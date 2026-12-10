@@ -1,0 +1,469 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\User;
+use App\Models\ClassSection;
+use App\Models\Groups;
+use App\Models\Group_Members;
+use App\Models\Invites;
+use App\Models\Join_Requests;
+use App\Services\GroupService;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
+use Maatwebsite\Excel\Facades\Excel;
+use App\Exports\StudentsExport;
+use App\Imports\StudentsImport;
+
+class StudentController extends Controller
+{
+    /**
+     * Hiển thị danh sách sinh viên
+     */
+    public function index(Request $request)
+    {
+        // Admin không còn trang quản lý danh sách sinh viên (yêu cầu 2026-10):
+        // admin xem danh sách SV qua chi tiết lớp -> bấm tên sinh viên vào trang chi tiết.
+        if (Auth::user()->role === 'admin') {
+            return redirect()->route('dashboard');
+        }
+
+        $user = Auth::user();
+
+        $query = User::where('role', 'student')
+            // Bó tối ưu D3: nạp 1 lần toàn bộ quan hệ view cần
+            // (trước đây `groupsJoined`/`groupsLed` lazy-load từng dòng ⇒ N+1).
+            ->with([
+                'classes.subject',
+                // Chỉ nạp đúng cột view dùng (isNotEmpty()/count()).
+                // groupsJoined: BelongsToMany khớp qua pivot nên chỉ cần group_id.
+                // groupsLed: HasMany khớp qua leader_id nên PHẢI kèm leader_id.
+                'groupsJoined' => fn ($q) => $q->select('groups.group_id'),
+                'groupsLed' => fn ($q) => $q->select('groups.group_id', 'groups.leader_id'),
+            ]);
+
+        // Nếu là lecturer, chỉ hiển thị sinh viên trong lớp mình dạy
+        if ($user->role === 'lecturer') {
+            $lecturerClassIds = $user->classes->pluck('class_id');
+            $query->whereHas('classes', function ($q) use ($lecturerClassIds) {
+
+                $q->whereIn('class_sections.class_id', $lecturerClassIds);
+            });
+
+            $classes = $user->classes;
+        } else {
+            $classes = ClassSection::with('subject')->get();
+        }
+
+        // Filter theo lớp
+        if ($request->filled('class_id')) {
+            $query->whereHas('classes', function ($q) use ($request) {
+                // FIX: Chỉ rõ tên bảng cho class_id
+                $q->where('class_sections.class_id', $request->class_id);
+            });
+        }
+
+        // Search theo tên hoặc email
+        if ($request->filled('search')) {
+            $query->where(function ($q) use ($request) {
+                $q->where('name', 'like', '%' . $request->search . '%')
+                    ->orWhere('email', 'like', '%' . $request->search . '%');
+            });
+        }
+
+        $students = $query->paginate(15)->withQueryString();
+
+        return view('students.index', compact('students', 'classes'));
+    }
+    /**
+     * Form tạo sinh viên mới
+     */
+    public function create()
+    {
+        $user = Auth::user();
+
+        if ($user->role === 'lecturer') {
+            $classes = $user->classes;
+        } else {
+            $classes = ClassSection::with('subject')->get();
+        }
+
+        return view('students.create', compact('classes'));
+    }
+
+    /**
+     * Lưu sinh viên mới
+     */
+    public function store(Request $request)
+    {
+        $validated = $request->validate([
+            'name' => 'required|string|max:255',
+            'email' => 'required|email',
+            'password' => 'required|string|min:6',
+            'class_ids' => 'required|array|min:1',
+            'class_ids.*' => 'exists:class_sections,class_id',
+        ], [
+            'class_ids.required' => 'Vui lòng chọn ít nhất một lớp học',
+            'class_ids.min' => 'Vui lòng chọn ít nhất một lớp học',
+            'password.min' => 'Mật khẩu phải có ít nhất 6 ký tự.',
+        ]);
+
+        // Kiểm tra email đã tồn tại chưa
+        $existingUser = User::where('email', $validated['email'])->first();
+
+        if ($existingUser) {
+            // Nếu user đã tồn tại
+
+            if ($existingUser->role !== 'student') {
+                return back()
+                    ->withInput()
+                    ->with('error', 'Email này đã được sử dụng bởi ' . ($existingUser->role === 'lecturer' ? 'giảng viên' : 'quản trị viên') . '!');
+            }
+
+            // Nếu là student, cập nhật thông tin
+            $existingUser->update([
+                'name' => $validated['name'],
+                'password' => Hash::make($validated['password']),
+            ]);
+
+            // Lấy danh sách lớp hiện tại
+            $currentClassIds = $existingUser->classes()->pluck('class_sections.class_id')->toArray();
+
+            // Tìm các lớp mới cần thêm
+            $newClassIds = array_diff($validated['class_ids'], $currentClassIds);
+
+            // Tìm các lớp đã có
+            $existingClassIds = array_intersect($validated['class_ids'], $currentClassIds);
+
+            if (!empty($newClassIds)) {
+                $existingUser->classes()->attach($newClassIds);
+            }
+
+            // Tạo thông báo chi tiết
+            $messages = [];
+            $messages[] = 'Đã cập nhật thông tin sinh viên';
+
+            if (!empty($newClassIds)) {
+                $messages[] = 'Thêm vào ' . count($newClassIds) . ' lớp mới';
+            }
+
+            if (!empty($existingClassIds)) {
+                $messages[] = 'Đã có trong ' . count($existingClassIds) . ' lớp';
+            }
+
+            $message = implode('. ', $messages) . '!';
+
+            return redirect()->route('students.show', $existingUser->user_id)
+                ->with('success', $message);
+        }
+
+        // Tạo sinh viên mới nếu chưa tồn tại
+        $student = User::create([
+            'name' => $validated['name'],
+            'email' => $validated['email'],
+            'password' => Hash::make($validated['password']),
+            'role' => 'student',
+            'isFirstLogin' => true,
+            'isHaveGroup' => false,
+        ]);
+
+        // Gán vào các lớp
+        $student->classes()->attach($validated['class_ids']);
+
+        return redirect()->route('students.show', $student->user_id)
+            ->with('success', 'Thêm sinh viên mới thành công vào ' . count($validated['class_ids']) . ' lớp!');
+    }
+    public function checkEmail(Request $request)
+    {
+        $email = $request->get('email');
+
+        if (!$email) {
+            return response()->json([
+                'exists' => false,
+                'message' => 'Email không được để trống'
+            ]);
+        }
+
+        $student = User::where('email', $email)->first();
+
+        if (!$student) {
+            return response()->json([
+                'exists' => false,
+                'message' => 'Email chưa tồn tại'
+            ]);
+        }
+
+        // Kiểm tra role
+        if ($student->role !== 'student') {
+            return response()->json([
+                'exists' => true,
+                'is_student' => false,
+                'message' => 'Email này thuộc về ' . ($student->role === 'lecturer' ? 'giảng viên' : 'quản trị viên'),
+                'student' => null
+            ]);
+        }
+
+        // Load classes
+        $student->load('classes.subject');
+
+        $classNames = $student->classes->map(function ($class) {
+            return $class->class_name;
+        })->implode(', ');
+
+        return response()->json([
+            'exists' => true,
+            'is_student' => true,
+            'student' => [
+                'user_id' => $student->user_id,
+                'name' => $student->name,
+                'email' => $student->email,
+                'classes' => $classNames ?: 'Chưa có lớp',
+                'class_ids' => $student->classes->pluck('class_id')->toArray()
+            ]
+        ]);
+    }
+    /**
+     * Xem chi tiết sinh viên
+     */
+    public function show($id)
+    {
+        $student = User::where('role', 'student')
+            ->with(['classes.subject', 'groupsJoined', 'groupsLed'])
+            ->findOrFail($id);
+
+        $user = Auth::user();
+
+        // Check quyền xem
+        if ($user->role === 'lecturer') {
+            $lecturerClassIds = $user->classes->pluck('class_id');
+            $studentClassIds = $student->classes->pluck('class_id');
+
+            if ($studentClassIds->intersect($lecturerClassIds)->isEmpty()) {
+                abort(403, 'Bạn không có quyền xem sinh viên này.');
+            }
+        }
+
+        return view('students.show', compact('student'));
+    }
+
+    /**
+     * Form chỉnh sửa sinh viên
+     */
+    public function edit($id)
+    {
+        $student = User::where('role', 'student')->findOrFail($id);
+
+        $user = Auth::user();
+
+        if ($user->role === 'lecturer') {
+            $classes = $user->classes;
+        } else {
+            $classes = ClassSection::with('subject')->get();
+        }
+
+        return view('students.edit', compact('student', 'classes'));
+    }
+
+    /**
+     * Cập nhật sinh viên
+     */
+    public function update(Request $request, $id)
+    {
+        $student = User::where('role', 'student')->findOrFail($id);
+
+        $validated = $request->validate([
+            'name' => 'required|string|max:255',
+            'email' => 'required|email|unique:users,email,' . $id . ',user_id',
+            'password' => 'nullable|string|min:6',
+            'class_ids' => 'required|array',
+            'class_ids.*' => 'exists:class_sections,class_id',
+        ], [
+            'password.min' => 'Mật khẩu phải có ít nhất 6 ký tự.',
+        ]);
+
+        // Cập nhật thông tin
+        $student->update([
+            'name' => $validated['name'],
+            'email' => $validated['email'],
+        ]);
+
+        // Cập nhật password nếu có
+        if ($request->filled('password')) {
+            $student->update(['password' => Hash::make($validated['password'])]);
+        }
+
+        // Bugfix B3 [R13]: Xác định các lớp bị bỏ để dọn dữ liệu nhóm liên quan
+        $oldClassIds = $student->classes()->pluck('class_sectionsclass_id') ?? $student->classes->pluck('class_id');
+        $newClassIds = collect($validated['class_ids'])->unique()->values();
+        $removedClassIds = $oldClassIds->diff($newClassIds)->values();
+
+        // Cập nhật lớp
+        $student->classes()->sync($newClassIds->toArray());
+
+        // Dọn dữ liệu nhóm khi sinh viên bị rời lớp (Bugfix B3 [R13])
+        if ($removedClassIds->isNotEmpty()) {
+            $this->cleanupGroupDataForRemovedClasses($student, $removedClassIds);
+        }
+
+        return redirect()->route('students.show', $student->user_id)
+            ->with('success', 'Cập nhật sinh viên thành công!');
+    }
+
+    /**
+     * Bugfix B3 [R13]: Dọn dữ liệu nhóm khi sinh viên bị rời lớp.
+     * - Xóa sinh viên khỏi group_members của nhóm thuộc lớp bị bỏ
+     * - Nếu sinh viên là leader: chuyển leader cho thành viên tiếp theo, hoặc giải tán nhóm nếu không còn thành viên
+     * - Hủy invites/join_requests còn pending của sinh viên trong các lớp bị bỏ
+     */
+    private function cleanupGroupDataForRemovedClasses(User $student, $removedClassIds): void
+    {
+        $groupService = app(GroupService::class);
+
+        // 1. Các nhóm thuộc lớp bị bỏ mà sinh viên đang là thành viên
+        $groupMemberships = Group_Members::where('user_id', $student->user_id)
+            ->whereHas('group', function ($q) use ($removedClassIds) {
+                $q->whereIn('class_id', $removedClassIds);
+            })->with('group')->get();
+
+        foreach ($groupMemberships as $membership) {
+            $group = $membership->group;
+            $membership->delete();
+            $groupService->updateStatus($group->fresh());
+        }
+
+        // 2. Các nhóm thuộc lớp bị bỏ mà sinh viên đang làm leader
+        //    L05 (Chốt 2a): dùng CHUNG quy tắc với GroupService —
+        //    còn thành viên đang học ⇒ chuyển quyền trưởng nhóm;
+        //    hết người ⇒ GIỮ nhóm lại với leader_id = người CUỐI CÙNG rời lớp (không xóa nhóm).
+        $ledGroups = Groups::where('leader_id', $student->user_id)
+            ->whereIn('class_id', $removedClassIds)
+            ->get();
+
+        foreach ($ledGroups as $group) {
+            $groupService->transferLeadershipOnLeave($group);
+        }
+
+        // 3. Hủy các lời mời / yêu cầu tham gia còn pending của sinh viên trong các lớp bị bỏ
+        $groupIdsInRemovedClasses = Groups::whereIn('class_id', $removedClassIds)->pluck('group_id');
+
+        Invites::where('member_id', $student->user_id)
+            ->where('status', 'Pending')
+            ->whereIn('group_id', $groupIdsInRemovedClasses)
+            ->update(['status' => 'Expired']);
+
+        Invites::where('invitedBy', $student->user_id)
+            ->where('status', 'Pending')
+            ->whereIn('group_id', $groupIdsInRemovedClasses)
+            ->update(['status' => 'Expired']);
+
+        Join_Requests::where('member_id', $student->user_id)
+            ->where('status', 'Pending')
+            ->whereIn('group_id', $groupIdsInRemovedClasses)
+            ->update(['status' => 'Expired']);
+    }
+
+    /**
+     * Xóa sinh viên
+     */
+    public function destroy($id)
+    {
+        $student = User::where('role', 'student')->findOrFail($id);
+
+        // Kiểm tra xem sinh viên có đang trong nhóm không
+        if ($student->groupsJoined->count() > 0 || $student->groupsLed->count() > 0) {
+            return redirect()->route('students.index')
+                ->with('error', 'Không thể xóa sinh viên đang trong nhóm!');
+        }
+
+        $student->delete();
+
+        return redirect()->route('students.index')
+            ->with('success', 'Xóa sinh viên thành công!');
+    }
+
+    /**
+     * Export danh sách sinh viên ra Excel
+     */
+    public function export(Request $request)
+    {
+        $classId = $request->get('class_id');
+
+        return Excel::download(new StudentsExport($classId), 'students_' . date('Y-m-d_H-i-s') . '.xlsx');
+    }
+
+    /**
+     * Hiển thị form import
+     */
+    public function importForm()
+    {
+        $user = Auth::user();
+
+        if ($user->role === 'lecturer') {
+            $classes = $user->classes;
+        } else {
+            $classes = ClassSection::with('subject')->get();
+        }
+
+        return view('students.import', compact('classes'));
+    }
+
+    /**
+     * Import sinh viên từ Excel
+     */
+    public function import(Request $request)
+    {
+        $request->validate([
+            'file' => 'required|mimes:xlsx,xls,csv',
+            'class_id' => 'required|exists:class_sections,class_id',
+        ]);
+
+        try {
+            Excel::import(new StudentsImport($request->class_id), $request->file('file'));
+
+            return redirect()->route('students.index')
+                ->with('success', 'Import sinh viên thành công!');
+        } catch (\Exception $e) {
+            return redirect()->back()
+                ->with('error', 'Có lỗi khi import: ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * Download template Excel
+     */
+    public function downloadTemplate()
+    {
+        $filePath = public_path('templates/students_template.xlsx');
+
+        if (file_exists($filePath)) {
+            return response()->download($filePath);
+        }
+
+        // Nếu không có file template, tạo một file mẫu đơn giản
+        return Excel::download(new \App\Exports\StudentTemplateExport(), 'students_template.xlsx');
+    }
+
+    /**
+     * L06 (quyết định 5b — cập nhật 2026-10-10): Reset mật khẩu sinh viên về mật khẩu mặc định 'password'.
+     * KHÔNG bắt buộc sinh viên đổi mật khẩu ở lần đăng nhập tiếp theo: cờ
+     * `users.must_change_password` được đặt về false (không bật mới + gỡ cờ cũ nếu có)
+     * ⇒ sinh viên đăng nhập ngay bằng 'password' và dùng hệ thống bình thường.
+     * L06 (quyết định 5a-B): CHỈ Admin được gọi; giảng viên/sinh viên gọi URL trực tiếp sẽ bị 403.
+     */
+    public function resetPassword($id)
+    {
+        abort_unless(Auth::user()->role === 'admin', 403, 'Chỉ quản trị viên mới được reset mật khẩu sinh viên.');
+
+        $student = User::where('role', 'student')->findOrFail($id);
+
+        $student->update([
+            'password' => Hash::make('password'),
+            // 2026-10-10: KHÔNG ép đổi mật khẩu sau khi admin reset.
+            'must_change_password' => false,
+        ]);
+
+        return back()->with('success', 'Đã reset mật khẩu cho sinh viên ' . $student->name . ' thành ' . chr(39) . 'password' . chr(39) . '. Sinh viên có thể đăng nhập ngay bằng mật khẩu này.');
+    }
+}
